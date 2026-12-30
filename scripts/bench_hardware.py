@@ -96,13 +96,15 @@ def _bench_single_config(
         actual_engram_params = model.engram.table_num_params()
         result["actual_engram_params"] = actual_engram_params
 
-        x = torch.randint(0, vocab_size, (batch_size, seq_len), device=device)
+        x_cpu = torch.randint(0, vocab_size, (batch_size, seq_len), device="cpu")
+        cpu_compressed_ids = comp.compress_tensor(x_cpu) if offload_mode != "gpu" else None
+        x = x_cpu.to(device)
         use_amp = device.type == "cuda"
 
         with torch.no_grad():
             for _ in range(warmup_iters):
                 with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                    model(x)
+                    model(x, cpu_compressed_ids=cpu_compressed_ids)
             if device.type == "cuda":
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -110,7 +112,7 @@ def _bench_single_config(
             t0 = time.perf_counter()
             for _ in range(bench_iters):
                 with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                    model(x)
+                    model(x, cpu_compressed_ids=cpu_compressed_ids)
             if device.type == "cuda":
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - t0
@@ -142,6 +144,8 @@ def _bench_single_config(
         else:
             result.update({"status": "error", "error": msg[:200]})
     finally:
+        if model is not None:
+            model.engram.close()
         del model
         _cleanup()
     return result

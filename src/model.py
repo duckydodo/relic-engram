@@ -214,6 +214,7 @@ class RelicLM(nn.Module):
         input_ids: torch.Tensor,
         num_loops: Optional[int] = None,
         compressed_ids: Optional[torch.Tensor] = None,
+        cpu_compressed_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run RelicLM forward pass.
 
@@ -221,21 +222,26 @@ class RelicLM(nn.Module):
             input_ids: Raw token IDs ``[B, T]``.
             num_loops: Optional override for Looped Core depth ``R`` (e.g., 1, 2, 4).
             compressed_ids: Optional precomputed canonical token IDs ``[B, T]``.
+            cpu_compressed_ids: Optional precomputed canonical token IDs already on CPU
+                (avoids a GPU->CPU sync stall in ``cpu_sync`` / ``cpu_async`` modes).
 
         Returns:
             Tuple ``(logits, mean_alpha)`` where ``logits`` has shape
             ``[B, T, vocab_size]`` and ``mean_alpha`` is a detached scalar FP32 tensor.
         """
-        if compressed_ids is None:
-            if self.compressor is not None:
-                compressed_ids = self.compressor.compress_tensor(input_ids)
-            else:
-                compressed_ids = input_ids
+        if self.engram.offload_mode in ("cpu_sync", "cpu_async") and cpu_compressed_ids is not None:
+            engram_ids = cpu_compressed_ids
+        elif compressed_ids is not None:
+            engram_ids = compressed_ids
+        elif self.compressor is not None:
+            engram_ids = self.compressor.compress_tensor(input_ids)
+        else:
+            engram_ids = input_ids
 
-        # In cpu_async ("Mikoshi") mode, kick off non-blocking H2D prefetch BEFORE Layer 0.
+        # In cpu_async ("Mikoshi") mode, kick off threaded H2D prefetch BEFORE Layer 0.
         prefetch_handle = None
         if self.engram.offload_mode == "cpu_async":
-            prefetch_handle = self.engram.prefetch(compressed_ids, device=input_ids.device)
+            prefetch_handle = self.engram.prefetch(engram_ids, device=input_ids.device)
 
         h = self.tok_emb(input_ids)
 
@@ -246,7 +252,7 @@ class RelicLM(nn.Module):
         # 2. The Relic (Engram injection at Layer 2).
         h, mean_alpha = self.engram(
             h,
-            compressed_ids=compressed_ids if prefetch_handle is None else None,
+            compressed_ids=engram_ids if prefetch_handle is None else None,
             prefetched=prefetch_handle,
         )
 

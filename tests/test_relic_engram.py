@@ -123,7 +123,18 @@ def test_engram_cpu_sync_and_async_parity_with_gpu_mode() -> None:
     out_sync, alpha_sync = engram_sync(h, compressed_ids=c_ids)
     handle = engram_async.prefetch(c_ids, device=h.device)
     assert handle is not None
+    assert handle.future is not None
     out_async, alpha_async = engram_async(h, prefetched=handle)
+    staging_first = engram_async._pinned_staging
+    assert staging_first is not None
+
+    # Repeat with same (B, T) and verify reusable staging buffer (no reallocation).
+    handle2 = engram_async.prefetch(c_ids, device=h.device)
+    assert handle2 is not None
+    out_async2, _ = engram_async(h, prefetched=handle2)
+    assert engram_async._pinned_staging is staging_first
+    assert torch.allclose(out_async, out_async2, atol=1e-5)
+    engram_async.close()
 
     assert torch.allclose(out_gpu, out_sync, atol=1e-5)
     assert torch.allclose(out_gpu, out_async, atol=1e-5)

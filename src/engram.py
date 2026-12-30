@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import random
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
@@ -43,10 +44,16 @@ def next_prime(n: int) -> int:
 
 @dataclass
 class PrefetchHandle:
-    """In-flight H2D Engram lookup buffer synchronized before Layer 2 consumes it."""
+    """In-flight H2D Engram lookup buffer synchronized before Layer 2 consumes it.
 
-    embeddings: torch.Tensor
+    Holds ``host_buffer`` alive until ``event`` completes to prevent DMA use-after-free,
+    and optionally holds a ``Future`` when running gather + H2D copy on the worker thread.
+    """
+
+    embeddings: Optional[torch.Tensor] = None
     event: Optional[torch.cuda.Event] = None
+    host_buffer: Optional[torch.Tensor] = None
+    future: Optional[Future[Tuple[torch.Tensor, Optional[torch.cuda.Event], torch.Tensor]]] = None
 
 
 class EngramModule(nn.Module):
@@ -117,6 +124,13 @@ class EngramModule(nn.Module):
         self.tables: Optional[nn.ModuleList] = None
         self._cpu_tables: Optional[List[torch.Tensor]] = None
         self._prefetch_stream: Optional[torch.cuda.Stream] = None
+        self._pinned_staging: Optional[torch.Tensor] = None
+        self._last_prefetch_event: Optional[torch.cuda.Event] = None
+        self._prefetch_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram_prefetch")
+            if offload_mode == "cpu_async"
+            else None
+        )
 
         if offload_mode == "gpu":
             self.tables = nn.ModuleList(
@@ -130,14 +144,19 @@ class EngramModule(nn.Module):
             pin = torch.cuda.is_available()
             gen = torch.Generator(device="cpu").manual_seed(seed)
             cpu_tables: List[torch.Tensor] = []
+            chunk_rows = 262_144  # ~32 MB temporary FP32 buffer for 2B-param safe init
             for size in self.table_sizes:
-                t = torch.empty((size, d_head), dtype=table_dtype, device="cpu")
-                # Fill in float32 chunks for reproducibility and low peak RAM.
-                t.copy_(
-                    torch.randn((size, d_head), generator=gen, dtype=torch.float32) * 0.02
+                t = torch.empty(
+                    (size, d_head), dtype=table_dtype, device="cpu", pin_memory=pin
                 )
-                if pin:
-                    t = t.pin_memory()
+                for start in range(0, size, chunk_rows):
+                    end = min(start + chunk_rows, size)
+                    t[start:end].copy_(
+                        torch.randn(
+                            (end - start, d_head), generator=gen, dtype=torch.float32
+                        )
+                        * 0.02
+                    )
                 cpu_tables.append(t)
             # Plain Python list so model.to("cuda") keeps Mikoshi tables in host RAM.
             self._cpu_tables = cpu_tables
@@ -208,20 +227,57 @@ class EngramModule(nn.Module):
             hash_ids.append(torch.remainder(acc, table_size))
         return hash_ids
 
+    def close(self) -> None:
+        """Shut down persistent prefetch executor and wait for in-flight DMA."""
+        if self._prefetch_executor is not None:
+            self._prefetch_executor.shutdown(wait=True)
+            self._prefetch_executor = None
+        if self._last_prefetch_event is not None:
+            self._last_prefetch_event.synchronize()
+            self._last_prefetch_event = None
+        self._pinned_staging = None
+
+    def __del__(self) -> None:
+        executor = getattr(self, "_prefetch_executor", None)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+
+    def _get_pinned_staging(self, bsz: int, seq_len: int) -> torch.Tensor:
+        """Return reusable contiguous pinned host buffer of shape [total_heads, B, T, d_head]."""
+        needed_shape = (self.total_heads, bsz, seq_len, self.d_head)
+        buf = self._pinned_staging
+        if buf is None or buf.shape != needed_shape or buf.dtype != self.table_dtype:
+            buf = torch.empty(
+                needed_shape,
+                dtype=self.table_dtype,
+                device="cpu",
+                pin_memory=torch.cuda.is_available(),
+            )
+            self._pinned_staging = buf
+        return buf
+
+    def _unpack_gathered(self, gathered: torch.Tensor) -> torch.Tensor:
+        """Convert [total_heads, B, T, d_head] staging layout to [B, T, d_mem]."""
+        _, bsz, seq_len, _ = gathered.shape
+        return gathered.permute(1, 2, 0, 3).contiguous().view(bsz, seq_len, self.d_mem)
+
     def _gather_cpu_tables(self, compressed_ids: torch.Tensor) -> torch.Tensor:
-        """Gather rows from pinned host-RAM tables into a contiguous CPU tensor."""
+        """Gather rows from pinned host-RAM tables into the reusable pinned staging buffer."""
         assert self._cpu_tables is not None
-        ids_cpu = compressed_ids.detach().to(device="cpu", dtype=torch.int64)
+        if compressed_ids.device.type == "cpu":
+            ids_cpu = compressed_ids.detach().to(dtype=torch.int64)
+        else:
+            ids_cpu = compressed_ids.detach().to(device="cpu", dtype=torch.int64)
+        bsz, seq_len = ids_cpu.shape
         hash_ids = self.compute_hash_ids(ids_cpu)
-        chunks = [
-            F.embedding(h_ids, table)
-            for h_ids, table in zip(hash_ids, self._cpu_tables)
-        ]
-        # [B, T, total_heads * d_head]
-        gathered = torch.cat(chunks, dim=-1).contiguous()
-        if torch.cuda.is_available() and not gathered.is_pinned():
-            gathered = gathered.pin_memory()
-        return gathered
+        staging = self._get_pinned_staging(bsz, seq_len)
+        for head_idx, (h_ids, table) in enumerate(zip(hash_ids, self._cpu_tables)):
+            out_slice = staging[head_idx].view(-1, self.d_head)
+            torch.index_select(table, 0, h_ids.reshape(-1), out=out_slice)
+        return staging
 
     def _gather_gpu_tables(self, compressed_ids: torch.Tensor) -> torch.Tensor:
         assert self.tables is not None
@@ -229,30 +285,55 @@ class EngramModule(nn.Module):
         chunks = [emb(h_ids) for emb, h_ids in zip(self.tables, hash_ids)]
         return torch.cat(chunks, dim=-1)
 
-    def prefetch(
+    def _prefetch_worker(
         self,
-        compressed_ids: torch.Tensor,
+        ids_cpu: torch.Tensor,
         device: torch.device,
-    ) -> Optional[PrefetchHandle]:
-        """Kick off async H2D prefetch for ``cpu_async`` mode.
+    ) -> Tuple[torch.Tensor, Optional[torch.cuda.Event], torch.Tensor]:
+        """Worker-thread task: wait for prior DMA, gather into pinned staging, launch H2D."""
+        # Prevent overwriting _pinned_staging while a previous H2D DMA is still reading it.
+        if self._last_prefetch_event is not None:
+            self._last_prefetch_event.synchronize()
 
-        Returns a ``PrefetchHandle`` to pass into ``forward(..., prefetched=handle)``.
-        Returns ``None`` in non-async modes.
-        """
-        if self.offload_mode != "cpu_async":
-            return None
-
-        gathered_cpu = self._gather_cpu_tables(compressed_ids)
+        gathered_cpu = self._gather_cpu_tables(ids_cpu)
         stream = self._get_prefetch_stream(device)
         if stream is not None:
             event = torch.cuda.Event()
             with torch.cuda.stream(stream):
                 emb_dev = gathered_cpu.to(device=device, non_blocking=True)
                 event.record(stream)
-            return PrefetchHandle(embeddings=emb_dev, event=event)
+            self._last_prefetch_event = event
+            return emb_dev, event, gathered_cpu
 
         # CPU fallback for unit testing the async interface without CUDA.
-        return PrefetchHandle(embeddings=gathered_cpu.to(device=device), event=None)
+        return gathered_cpu.to(device=device), None, gathered_cpu
+
+    def prefetch(
+        self,
+        compressed_ids: torch.Tensor,
+        device: torch.device,
+    ) -> Optional[PrefetchHandle]:
+        """Kick off threaded async H2D prefetch for ``cpu_async`` mode.
+
+        Returns a ``PrefetchHandle`` holding the ``Future`` immediately so the main thread
+        can queue Prelude Layers 0-1 on the GPU default stream concurrently.
+        Returns ``None`` in non-async modes.
+        """
+        if self.offload_mode != "cpu_async":
+            return None
+
+        if self._prefetch_executor is None:
+            self._prefetch_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="engram_prefetch"
+            )
+
+        if compressed_ids.device.type == "cpu":
+            ids_cpu = compressed_ids.detach().to(dtype=torch.int64)
+        else:
+            ids_cpu = compressed_ids.detach().to(device="cpu", dtype=torch.int64)
+
+        fut = self._prefetch_executor.submit(self._prefetch_worker, ids_cpu, device)
+        return PrefetchHandle(future=fut)
 
     def load_tables_from_gpu_state(self, state_tables: Sequence[torch.Tensor]) -> None:
         """Helper to copy trained weights into CPU Mikoshi tables."""
@@ -281,9 +362,15 @@ class EngramModule(nn.Module):
             and ``mean_alpha`` is a detached scalar FP32 tensor in ``(0, 1)``.
         """
         if prefetched is not None:
+            if prefetched.future is not None:
+                emb_dev, event, host_buf = prefetched.future.result()
+                prefetched.embeddings = emb_dev
+                prefetched.event = event
+                prefetched.host_buffer = host_buf
             if prefetched.event is not None and h.is_cuda:
                 torch.cuda.current_stream(h.device).wait_event(prefetched.event)
-            e_t = prefetched.embeddings
+            assert prefetched.embeddings is not None
+            e_t = self._unpack_gathered(prefetched.embeddings)
         else:
             if compressed_ids is None:
                 raise ValueError("compressed_ids is required when prefetched is None")
@@ -291,13 +378,20 @@ class EngramModule(nn.Module):
                 e_t = self._gather_gpu_tables(compressed_ids)
             elif self.offload_mode == "cpu_sync":
                 gathered_cpu = self._gather_cpu_tables(compressed_ids)
-                e_t = gathered_cpu.to(device=h.device, non_blocking=False)
+                e_t = self._unpack_gathered(
+                    gathered_cpu.to(device=h.device, non_blocking=False)
+                )
             else:
                 handle = self.prefetch(compressed_ids, device=h.device)
                 assert handle is not None
-                if handle.event is not None and h.is_cuda:
-                    torch.cuda.current_stream(h.device).wait_event(handle.event)
-                e_t = handle.embeddings
+                assert handle.future is not None
+                emb_dev, event, host_buf = handle.future.result()
+                handle.embeddings = emb_dev
+                handle.event = event
+                handle.host_buffer = host_buf
+                if event is not None and h.is_cuda:
+                    torch.cuda.current_stream(h.device).wait_event(event)
+                e_t = self._unpack_gathered(emb_dev)
 
         # FP32 context-aware gating to avoid FP16 overflow/underflow on T4.
         orig_dtype = h.dtype
