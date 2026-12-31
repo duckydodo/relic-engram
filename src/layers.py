@@ -234,6 +234,10 @@ class DeepSeekMoE(nn.Module):
         for expert_idx, expert in enumerate(self.experts):
             token_pos, k_pos = torch.where(topk_idx == expert_idx)
             if token_pos.numel() == 0:
+                if self.training:
+                    # Guarantee every SwiGLU parameter receives a 0.0 grad for DDP sync.
+                    touch = sum(p.sum() for p in expert.parameters())
+                    routed_out = routed_out + (0.0 * touch).to(routed_out.dtype)
                 continue
             exp_in = x_flat[token_pos]
             exp_out = expert(exp_in)

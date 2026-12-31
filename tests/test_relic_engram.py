@@ -176,6 +176,50 @@ def test_deepseek_moe_aux_loss_free_bias_updates() -> None:
     assert moe.last_expert_counts.sum().item() == 2 * 16 * moe.top_k
 
 
+def test_zero_token_moe_experts_still_receive_grad() -> None:
+    torch.manual_seed(0)
+    comp = TokenizerCompressor.from_synthetic(vocab_size=64)
+    cfg = RelicConfig(
+        vocab_size=64,
+        d_model=32,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=64,
+        num_experts=6,
+        top_k=2,
+        num_loops=2,
+        swa_window_size=8,
+        engram_num_heads=2,
+        engram_d_head=8,
+        engram_base_table_size=31,
+        offload_mode="gpu",
+        max_seq_len=32,
+    )
+    model = RelicLM(cfg, compressor=comp)
+    model.train()
+
+    # Force expert 0 to receive 0 tokens in every MoE block via extreme negative bias.
+    for moe in model._iter_moe_layers():
+        with torch.no_grad():
+            moe.routing_bias.zero_()
+            moe.routing_bias[0] = -1e4
+
+    x = torch.randint(0, 64, (2, 8))
+    logits, _ = model(x)
+    for moe in model._iter_moe_layers():
+        assert moe.last_expert_counts[0].item() == 0.0
+
+    loss = logits.pow(2).mean()
+    loss.backward()
+
+    missing = [name for name, p in model.named_parameters() if p.grad is None]
+    assert not missing, f"Parameters missing gradients: {missing}"
+    for moe in model._iter_moe_layers():
+        for p in moe.experts[0].parameters():
+            assert p.grad is not None
+            assert torch.all(p.grad == 0.0)
+
+
 def test_relic_lm_variable_loops_and_backward() -> None:
     torch.manual_seed(0)
     comp = TokenizerCompressor.from_synthetic(vocab_size=128)

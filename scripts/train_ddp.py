@@ -61,9 +61,10 @@ def setup_distributed() -> Tuple[int, int, int, torch.device, bool]:
         if use_cuda:
             torch.cuda.set_device(local_rank)
             device = torch.device("cuda", local_rank)
+            dist.init_process_group(backend=backend, device_id=device)
         else:
             device = torch.device("cpu")
-        dist.init_process_group(backend=backend)
+            dist.init_process_group(backend=backend)
         return rank, local_rank, world_size, device, True
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -266,7 +267,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--decay_steps", type=int, default=0)
     parser.add_argument("--lr_schedule", type=str, default="wsd", choices=("wsd", "cosine"))
     parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--moe_bias_lr", type=float, default=1e-3)
+    parser.add_argument("--moe_bias_lr", type=float, default=5e-3)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--grad_accum", type=int, default=4)
@@ -408,7 +409,11 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
     model: torch.nn.Module = (
-        DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None)
+        DDP(
+            raw_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            find_unused_parameters=False,
+        )
         if is_ddp
         else raw_model
     )
