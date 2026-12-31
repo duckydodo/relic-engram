@@ -32,6 +32,7 @@ class RelicConfig:
     engram_d_head: int = 32
     engram_base_table_size: int = 16381
     engram_kernel_size: int = 4
+    engram_table_dtype: Optional[str] = None
     offload_mode: str = "gpu"
     max_seq_len: int = 1024
     dropout: float = 0.0
@@ -49,6 +50,23 @@ class RelicConfig:
         if "engram_n_gram_orders" in copied:
             copied["engram_n_gram_orders"] = tuple(int(x) for x in copied["engram_n_gram_orders"])  # type: ignore[arg-type]
         return cls(**copied)  # type: ignore[arg-type]
+
+
+_DTYPE_MAP: Dict[str, torch.dtype] = {
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
+def _resolve_table_dtype(name: Optional[str]) -> Optional[torch.dtype]:
+    if name is None:
+        return None
+    key = name.lower()
+    if key not in _DTYPE_MAP:
+        raise ValueError(f"Unsupported engram_table_dtype={name!r}; expected one of {tuple(_DTYPE_MAP)}")
+    return _DTYPE_MAP[key]
 
 
 class RelicLM(nn.Module):
@@ -99,6 +117,7 @@ class RelicLM(nn.Module):
             base_table_size=config.engram_base_table_size,
             kernel_size=config.engram_kernel_size,
             offload_mode=config.offload_mode,
+            table_dtype=_resolve_table_dtype(config.engram_table_dtype),
             seed=config.seed,
         )
 

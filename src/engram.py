@@ -134,12 +134,10 @@ class EngramModule(nn.Module):
 
         if offload_mode == "gpu":
             self.tables = nn.ModuleList(
-                [nn.Embedding(size, d_head) for size in self.table_sizes]
+                [nn.Embedding(size, d_head, dtype=table_dtype) for size in self.table_sizes]
             )
             for emb in self.tables:
                 nn.init.normal_(emb.weight, mean=0.0, std=0.02)
-                if table_dtype != emb.weight.dtype:
-                    emb.weight.data = emb.weight.data.to(table_dtype)
         else:
             pin = torch.cuda.is_available()
             gen = torch.Generator(device="cpu").manual_seed(seed)

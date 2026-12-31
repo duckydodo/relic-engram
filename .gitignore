@@ -13,3 +13,4 @@ data/
 *.jsonl
 *.png
 .DS_Store
+memes/

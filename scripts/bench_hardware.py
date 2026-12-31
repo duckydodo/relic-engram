@@ -74,9 +74,12 @@ def _bench_single_config(
         engram_num_heads=num_heads,
         engram_d_head=d_head,
         engram_base_table_size=base_rows,
+        engram_table_dtype="float16",
         offload_mode=offload_mode,
         max_seq_len=max(seq_len, 1024),
     )
+    label = f"{target_params/1e6:.0f}M" if target_params < 1e9 else f"{target_params/1e9:.1f}B"
+    print(f"[bench] starting {label} mode={offload_mode} (base_rows={base_rows:,})...", flush=True)
     result: Dict[str, Any] = {
         "target_engram_params": target_params,
         "offload_mode": offload_mode,
@@ -87,11 +90,6 @@ def _bench_single_config(
     try:
         comp = TokenizerCompressor.from_synthetic(vocab_size=vocab_size)
         model = RelicLM(cfg, compressor=comp).to(device)
-        if offload_mode == "gpu":
-            # Cast Engram tables to FP16 for apples-to-apples comparison with Mikoshi FP16 tables.
-            assert model.engram.tables is not None
-            for emb in model.engram.tables:
-                emb.to(dtype=torch.float16)
         model.eval()
         actual_engram_params = model.engram.table_num_params()
         result["actual_engram_params"] = actual_engram_params

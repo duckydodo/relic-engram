@@ -680,6 +680,10 @@ def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
     train(args)
+    if "WORLD_SIZE" in os.environ:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
